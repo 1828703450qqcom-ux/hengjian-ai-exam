@@ -14,7 +14,7 @@ from ..models import (
     Paper, PaperQuestion, Question, GradingRecord, GradeArbitration,
     GradingQualityLog, ProctorEvent,
 )
-from .auth import get_current_user
+from ..deps import get_current_user, require_roles
 
 router = APIRouter(prefix="/api/exams-enhanced", tags=["AI考试增强功能"])
 
@@ -63,7 +63,7 @@ def list_templates(
 def create_template(
     req: TemplateReq,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "teacher")),
 ):
     """保存为考试模板"""
     data = req.exam_data
@@ -125,7 +125,7 @@ def apply_template(
 def delete_template(
     template_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "teacher")),
 ):
     """删除考试模板"""
     template = db.query(Exam).filter(Exam.id == template_id, Exam.is_template == True).first()
@@ -148,9 +148,11 @@ class ExtendTimeReq(BaseModel):
 def extend_exam_time(
     req: ExtendTimeReq,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "teacher", "proctor")),
 ):
     """延时考试（监考教师对断网/断电学生单独延时）"""
+    if req.extra_minutes <= 0:
+        raise HTTPException(400, "延时分钟数必须大于0")
     session = db.query(ExamSession).filter(ExamSession.id == req.session_id).first()
     if not session:
         raise HTTPException(404, "考试会话不存在")
@@ -194,7 +196,7 @@ class RestoreExamReq(BaseModel):
 def restore_exam(
     req: RestoreExamReq,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "teacher", "proctor")),
 ):
     """恢复考试（误交卷等异常情况，学生需重新签署承诺书和人脸核验）"""
     session = db.query(ExamSession).filter(ExamSession.id == req.session_id).first()
@@ -468,12 +470,13 @@ class QualityCheckReq(BaseModel):
 def grading_quality_check(
     req: QualityCheckReq,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "teacher")),
 ):
     """阅卷质量检查（组长抽样查看、打回重评）"""
     answer = db.query(StudentAnswer).filter(StudentAnswer.id == req.answer_id).first()
     if not answer:
         raise HTTPException(404, "答题记录不存在")
+    session = db.query(ExamSession).filter(ExamSession.id == answer.session_id).first()
 
     # 获取原阅卷教师
     original_record = db.query(GradingRecord).filter(
@@ -482,7 +485,7 @@ def grading_quality_check(
     ).first()
 
     log = GradingQualityLog(
-        exam_id=answer.session.exam_id if answer.session else None,
+        exam_id=session.exam_id if session else None,
         grader_id=original_record.grader_id if original_record else None,
         checker_id=current_user.id,
         answer_id=req.answer_id,
@@ -516,38 +519,38 @@ def grading_quality_check(
 def grading_quality_stats(
     exam_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "teacher")),
 ):
     """阅卷质量统计（评分偏差率/仲裁率/打回率）"""
     sessions = db.query(ExamSession.id).filter(ExamSession.exam_id == exam_id).all()
     session_ids = [s.id for s in sessions]
 
-    # 总阅卷数
-    total_graded = db.query(StudentAnswer).filter(
-        StudentAnswer.session_id.in_(session_ids),
-        StudentAnswer.grading_status == "teacher_graded",
-    ).count()
-
-    # 仲裁数
-    arbitration_count = db.query(GradeArbitration).filter(
-        GradeArbitration.session_id.in_(session_ids),
-    ).count()
+    if session_ids:
+        total_graded = db.query(StudentAnswer).filter(
+            StudentAnswer.session_id.in_(session_ids),
+            StudentAnswer.grading_status == "teacher_graded",
+        ).count()
+        arbitration_count = db.query(GradeArbitration).filter(
+            GradeArbitration.session_id.in_(session_ids),
+        ).count()
+        grader_stats = db.query(
+            GradingRecord.grader_id,
+            func.count(GradingRecord.id).label("total"),
+            func.avg(GradingRecord.score).label("avg_score"),
+        ).filter(
+            GradingRecord.session_id.in_(session_ids),
+            GradingRecord.is_ai == False,
+        ).group_by(GradingRecord.grader_id).all()
+    else:
+        total_graded = 0
+        arbitration_count = 0
+        grader_stats = []
 
     # 打回数
     reject_count = db.query(GradingQualityLog).filter(
         GradingQualityLog.exam_id == exam_id,
         GradingQualityLog.action == "reject",
     ).count()
-
-    # 各教师阅卷统计
-    grader_stats = db.query(
-        GradingRecord.grader_id,
-        func.count(GradingRecord.id).label("total"),
-        func.avg(GradingRecord.score).label("avg_score"),
-    ).filter(
-        GradingRecord.session_id.in_(session_ids),
-        GradingRecord.is_ai == False,
-    ).group_by(GradingRecord.grader_id).all()
 
     grader_list = []
     for gs in grader_stats:
@@ -579,7 +582,7 @@ def archive_list(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "teacher")),
 ):
     """归档中心：查询历史考试归档资料"""
     q = db.query(Exam).filter(Exam.status == "finished")
@@ -593,13 +596,14 @@ def archive_list(
         q = q.filter(Exam.end_time <= datetime.fromisoformat(end_date))
 
     exams = q.order_by(Exam.start_time.desc()).all()
+    course_names = {c.id: c.name for c in db.query(Course).all()}
     return {
         "exams": [
             {
                 "id": e.id,
                 "title": e.title,
                 "course_id": e.course_id,
-                "course": e.course.name if e.course else "",
+                "course": course_names.get(e.course_id, ""),
                 "exam_type": e.exam_type,
                 "exam_level": e.exam_level,
                 "start_time": e.start_time.isoformat() if e.start_time else None,
@@ -621,7 +625,7 @@ def archive_list(
 def archive_materials(
     exam_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "teacher")),
 ):
     """获取考试归档材料清单（成绩单、成绩报告、试卷包、登录日志、监考日志等）"""
     exam = db.query(Exam).filter(Exam.id == exam_id).first()
@@ -690,7 +694,7 @@ def archive_proctor_log(
     student_id: Optional[int] = None,
     event_type: Optional[str] = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "teacher")),
 ):
     """下载/查询监考日志（支持按考场、监考教师、操作类型、学生姓名筛选）"""
     sessions = db.query(ExamSession).filter(ExamSession.exam_id == exam_id)
@@ -698,6 +702,9 @@ def archive_proctor_log(
         sessions = sessions.filter(ExamSession.user_id == student_id)
     sessions = sessions.all()
     session_ids = [s.id for s in sessions]
+    user_ids = {s.user_id for s in sessions if s.user_id}
+    user_names = {u.id: u.name for u in db.query(User).filter(User.id.in_(user_ids)).all()} if user_ids else {}
+    session_student_names = {s.id: user_names.get(s.user_id, "未知") for s in sessions}
 
     q = db.query(ProctorEvent).filter(ProctorEvent.session_id.in_(session_ids)) if session_ids else db.query(ProctorEvent).filter(False)
     if event_type:
@@ -712,7 +719,7 @@ def archive_proctor_log(
             {
                 "id": e.id,
                 "session_id": e.session_id,
-                "student_name": e.session.user.name if e.session and e.session.user else "未知",
+                "student_name": session_student_names.get(e.session_id, "未知"),
                 "event_type": e.event_type,
                 "timestamp": e.timestamp.isoformat() if e.timestamp else None,
                 "confidence": e.confidence,
@@ -731,7 +738,7 @@ def archive_student_search(
     student_no: Optional[str] = None,
     student_name: Optional[str] = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "teacher")),
 ):
     """按学号或姓名搜索学生成绩和答卷"""
     q = db.query(User).filter(User.role == "student")
