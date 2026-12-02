@@ -28,6 +28,8 @@ def get_current_user(authorization: str = Header(None), db: Session = Depends(ge
     user = db.query(User).filter(User.id == uid).first()
     if not user:
         raise HTTPException(status_code=401, detail="用户不存在")
+    if user.status != "active":
+        raise HTTPException(status_code=403, detail="账号已被禁用")
     return user
 
 

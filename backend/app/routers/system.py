@@ -1,12 +1,12 @@
 import time
 import math
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
 from ..database import get_db
-from ..models import User, Course, CourseTeacher, ExamSession, CapabilitySnapshot, AuditLog, Question, Paper, Exam
+from ..models import User, Course, CourseTeacher, ExamSession, CapabilitySnapshot, AuditLog, Question, Paper, PaperQuestion, Exam
 from ..config import KPI
-from ..deps import get_current_user
+from ..deps import get_current_user, require_roles
 
 router = APIRouter(prefix="/api/system", tags=["system"])
 
@@ -71,7 +71,7 @@ def courses(user: User = Depends(get_current_user), db: Session = Depends(get_db
 
 
 @router.get("/users")
-def users(role: str = "", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def users(role: str = "", user: User = Depends(require_roles("admin", "teacher")), db: Session = Depends(get_db)):
     q = db.query(User)
     if role:
         q = q.filter(User.role == role)
@@ -79,7 +79,7 @@ def users(role: str = "", user: User = Depends(get_current_user), db: Session = 
 
 
 @router.get("/audit")
-def audit_logs(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def audit_logs(user: User = Depends(require_roles("admin", "teacher")), db: Session = Depends(get_db)):
     logs = db.query(AuditLog).order_by(AuditLog.id.desc()).limit(100).all()
     return {"items": [{
         "id": l.id, "action": l.action, "target": l.target, "detail": l.detail or {},
@@ -97,40 +97,44 @@ def global_search(
     """全局搜索：跨模块搜索考试、题目、试卷、用户、课程"""
     results = {"exams": [], "questions": [], "papers": [], "users": [], "courses": []}
     keyword = f"%{q}%"
+    is_staff = user.role in ("admin", "teacher")
 
     if type in ("all", "exam"):
-        exams = db.query(Exam).filter(
-            or_(Exam.title.like(keyword), Exam.description.like(keyword))
-        ).limit(10).all()
+        exam_query = db.query(Exam).filter(Exam.title.like(keyword))
+        if not is_staff:
+            exam_query = exam_query.filter(Exam.status != "draft")
+        exams = exam_query.limit(10).all()
         results["exams"] = [{"id": e.id, "title": e.title, "status": e.status,
                              "start_time": e.start_time.isoformat() if e.start_time else None} for e in exams]
 
-    if type in ("all", "question"):
+    if is_staff and type in ("all", "question"):
         questions = db.query(Question).filter(
-            or_(Question.content.like(keyword), Question.knowledge_point.like(keyword))
+            or_(Question.stem.like(keyword), Question.subject.like(keyword))
         ).limit(10).all()
-        results["questions"] = [{"id": q.id, "content": q.content[:100], "type": q.type,
-                                 "difficulty": q.difficulty, "knowledge_point": q.knowledge_point} for q in questions]
+        results["questions"] = [{"id": q_row.id, "content": (q_row.stem or "")[:100], "type": q_row.type,
+                                 "difficulty": q_row.difficulty, "knowledge_point": q_row.subject or ""} for q_row in questions]
 
-    if type in ("all", "paper"):
-        papers = db.query(Paper).filter(
-            or_(Paper.title.like(keyword), Paper.description.like(keyword))
-        ).limit(10).all()
-        results["papers"] = [{"id": p.id, "title": p.title, "total_score": p.total_score,
-                              "question_count": p.question_count} for p in papers]
+    if is_staff and type in ("all", "paper"):
+        papers = db.query(Paper).filter(Paper.title.like(keyword)).limit(10).all()
+        results["papers"] = [{
+            "id": p.id,
+            "title": p.title,
+            "total_score": p.total_score,
+            "question_count": db.query(PaperQuestion).filter(PaperQuestion.paper_id == p.id).count(),
+        } for p in papers]
 
-    if type in ("all", "user"):
-        users = db.query(User).filter(
-            or_(User.username.like(keyword), User.real_name.like(keyword), User.student_id.like(keyword))
+    if is_staff and type in ("all", "user"):
+        matched_users = db.query(User).filter(
+            or_(User.username.like(keyword), User.name.like(keyword), User.student_no.like(keyword))
         ).limit(10).all()
-        results["users"] = [{"id": u.id, "username": u.username, "real_name": u.real_name,
-                             "role": u.role, "student_id": u.student_id} for u in users]
+        results["users"] = [{"id": u.id, "username": u.username, "real_name": u.name,
+                             "role": u.role, "student_id": u.student_no} for u in matched_users]
 
     if type in ("all", "course"):
-        courses = db.query(Course).filter(
+        matched_courses = db.query(Course).filter(
             or_(Course.name.like(keyword), Course.code.like(keyword))
         ).limit(10).all()
-        results["courses"] = [{"id": c.id, "code": c.code, "name": c.name, "credit": c.credit} for c in courses]
+        results["courses"] = [{"id": c.id, "code": c.code, "name": c.name, "credit": c.credit} for c in matched_courses]
 
     total = sum(len(v) for v in results.values())
     return {"query": q, "type": type, "total": total, "results": results}
@@ -161,12 +165,18 @@ def get_course_teachers(course_id: int, user: User = Depends(get_current_user), 
 
 
 @router.post("/courses/{course_id}/teachers")
-def add_course_teacher(course_id: int, body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def add_course_teacher(course_id: int, body: dict, user: User = Depends(require_roles("admin", "teacher")), db: Session = Depends(get_db)):
     """添加教师到课程题库（指定角色和权限）"""
+    course = db.query(Course).filter(Course.id == course_id).first()
+    if not course:
+        raise HTTPException(status_code=404, detail="课程不存在")
     teacher_id = body.get("teacher_id")
     role = body.get("role", "teacher")
     if not teacher_id:
-        return {"error": "teacher_id is required"}, 400
+        raise HTTPException(status_code=400, detail="teacher_id is required")
+    t = db.query(User).filter(User.id == teacher_id).first()
+    if not t or t.role not in ("admin", "teacher"):
+        raise HTTPException(status_code=400, detail="目标用户不是有效教师账号")
 
     # 检查是否已存在
     existing = db.query(CourseTeacher).filter(
@@ -174,7 +184,7 @@ def add_course_teacher(course_id: int, body: dict, user: User = Depends(get_curr
         CourseTeacher.teacher_id == teacher_id
     ).first()
     if existing:
-        return {"error": "该教师已在此课程中", "existing": True}, 400
+        raise HTTPException(status_code=400, detail="该教师已在此课程中")
 
     ct = CourseTeacher(
         course_id=course_id, teacher_id=teacher_id, role=role,
@@ -186,16 +196,15 @@ def add_course_teacher(course_id: int, body: dict, user: User = Depends(get_curr
     db.add(ct)
     db.commit()
     db.refresh(ct)
-    t = db.query(User).filter(User.id == teacher_id).first()
-    return {"success": True, "id": ct.id, "name": t.name if t else "", "role": role}
+    return {"success": True, "id": ct.id, "name": t.name, "role": role}
 
 
 @router.put("/courses/{course_id}/teachers/{ct_id}")
-def update_course_teacher(course_id: int, ct_id: int, body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def update_course_teacher(course_id: int, ct_id: int, body: dict, user: User = Depends(require_roles("admin", "teacher")), db: Session = Depends(get_db)):
     """更新课程教师的角色和权限"""
     ct = db.query(CourseTeacher).filter(CourseTeacher.id == ct_id, CourseTeacher.course_id == course_id).first()
     if not ct:
-        return {"error": "记录不存在"}, 404
+        raise HTTPException(status_code=404, detail="记录不存在")
     if "role" in body:
         ct.role = body["role"]
     if "can_edit_questions" in body:
@@ -211,18 +220,18 @@ def update_course_teacher(course_id: int, ct_id: int, body: dict, user: User = D
 
 
 @router.delete("/courses/{course_id}/teachers/{ct_id}")
-def remove_course_teacher(course_id: int, ct_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def remove_course_teacher(course_id: int, ct_id: int, user: User = Depends(require_roles("admin", "teacher")), db: Session = Depends(get_db)):
     """从课程移除教师"""
     ct = db.query(CourseTeacher).filter(CourseTeacher.id == ct_id, CourseTeacher.course_id == course_id).first()
     if not ct:
-        return {"error": "记录不存在"}, 404
+        raise HTTPException(status_code=404, detail="记录不存在")
     db.delete(ct)
     db.commit()
     return {"success": True}
 
 
 @router.get("/teachers/available")
-def available_teachers(course_id: int = 0, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def available_teachers(course_id: int = 0, user: User = Depends(require_roles("admin", "teacher")), db: Session = Depends(get_db)):
     """获取可添加到课程的教师列表（排除已在课程中的）"""
     teachers = db.query(User).filter(User.role == "teacher").order_by(User.id).all()
     if course_id:
