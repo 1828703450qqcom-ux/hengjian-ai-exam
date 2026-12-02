@@ -114,6 +114,10 @@ def start_exam(eid: int, user: User = Depends(get_current_user), db: Session = D
         raise HTTPException(404, "考试不存在")
     if e.status != "published":
         raise HTTPException(400, "考试未开放")
+    if user.role == "student":
+        participant = db.query(ExamParticipant).filter_by(exam_id=eid, user_id=user.id).first()
+        if not participant:
+            raise HTTPException(403, "您未被安排参加本场考试")
     existing = db.query(ExamSession).filter_by(exam_id=eid, user_id=user.id).first()
     if existing and existing.status in ("submitted", "grading", "graded"):
         raise HTTPException(400, "你已完成本场考试")
@@ -150,10 +154,11 @@ def submit(sid: int, payload: dict, user: User = Depends(get_current_user), db: 
     session = db.query(ExamSession).get(sid)
     if not session or session.user_id != user.id:
         raise HTTPException(404, "会话不存在")
+    if session.status != "in_progress" or session.submit_time is not None:
+        raise HTTPException(400, "考试已提交，不能重复修改答案")
     answers = payload.get("answers", [])  # [{question_id, answer, time_used_sec}]
-    if not session.submit_time:
-        session.submit_time = datetime.utcnow()
-        session.status = "submitted"
+    session.submit_time = datetime.utcnow()
+    session.status = "submitted"
     for a in answers:
         sa = db.query(StudentAnswer).filter_by(session_id=sid, question_id=a.get("question_id")).first()
         if not sa:
@@ -170,6 +175,8 @@ def get_session(sid: int, user: User = Depends(get_current_user), db: Session = 
     session = db.query(ExamSession).get(sid)
     if not session:
         raise HTTPException(404, "会话不存在")
+    if user.role == "student" and session.user_id != user.id:
+        raise HTTPException(403, "无权查看他人考试会话")
     answers = db.query(StudentAnswer).filter_by(session_id=sid).all()
     return {
         "id": session.id, "exam_id": session.exam_id, "status": session.status,
@@ -248,7 +255,7 @@ def exam_checkin(payload: dict, user: User = Depends(require_roles("student")), 
 # ============ 试卷预览 ============
 
 @router.get("/{exam_id}/paper-preview")
-def paper_preview(exam_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def paper_preview(exam_id: int, user: User = Depends(require_roles("admin", "teacher")), db: Session = Depends(get_db)):
     """试卷预览：获取考试关联试卷的完整结构，用于创建考试前预览"""
     exam = db.query(Exam).get(exam_id)
     if not exam:
@@ -257,7 +264,7 @@ def paper_preview(exam_id: int, user: User = Depends(get_current_user), db: Sess
     if not paper:
         raise HTTPException(404, "试卷不存在")
 
-    pqs = db.query(PaperQuestion).filter_by(paper_id=paper.id).order_by(PaperQuestion.order).all()
+    pqs = db.query(PaperQuestion).filter_by(paper_id=paper.id).order_by(PaperQuestion.order_index).all()
     questions = []
     type_stats = {}
     total_score = 0
@@ -268,10 +275,10 @@ def paper_preview(exam_id: int, user: User = Depends(get_current_user), db: Sess
             type_stats[qtype] = type_stats.get(qtype, 0) + 1
             total_score += pq.score or 0
             questions.append({
-                "id": q.id, "order": pq.order, "type": qtype,
+                "id": q.id, "order": pq.order_index, "type": qtype,
                 "stem": q.stem[:300], "options": q.options or [],
                 "score": pq.score or 0, "difficulty": q.difficulty,
-                "knowledge_point": q.knowledge_point or "",
+                "knowledge_point": q.subject or "",
             })
 
     # 难度分布

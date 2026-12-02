@@ -39,20 +39,23 @@ def list_questions(course_id: int = 0, qtype: str = "", keyword: str = "",
     if keyword:
         q = q.filter(Question.stem.contains(keyword))
     items = []
+    include_solution = user.role in ("admin", "teacher")
     for question in q.order_by(Question.id.desc()).limit(300).all():
-        items.append(question_to_dict(db, question))
+        items.append(question_to_dict(db, question, include_solution=include_solution))
     return {"items": items, "total": len(items)}
 
 
-def question_to_dict(db: Session, question: Question) -> dict:
+def question_to_dict(db: Session, question: Question, include_solution: bool = True) -> dict:
     provenance = db.query(QuestionProvenance).filter_by(question_id=question.id).first()
     kps = [r.kp_id for r in db.query(QuestionKP).filter_by(question_id=question.id).all()]
     dims = [r.dim_id for r in db.query(QuestionDim).filter_by(question_id=question.id).all()]
     return {
         "id": question.id, "course_id": question.course_id, "type": question.type,
         "subject": question.subject, "stem": question.stem, "options": question.options or [],
-        "answer": question.answer, "analysis": question.analysis,
-        "scoring_rubric": question.scoring_rubric or {}, "difficulty": question.difficulty,
+        "answer": question.answer if include_solution else "",
+        "analysis": question.analysis if include_solution else "",
+        "scoring_rubric": (question.scoring_rubric or {}) if include_solution else {},
+        "difficulty": question.difficulty,
         "source": question.source, "status": question.status,
         "discrimination": question.discrimination, "tags": question.tags or [], "kps": kps, "dims": dims,
         "created_at": question.created_at.isoformat() if question.created_at else None,
