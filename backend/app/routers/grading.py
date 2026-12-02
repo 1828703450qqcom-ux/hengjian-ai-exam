@@ -5,7 +5,7 @@ from math import isfinite
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..models import (
-    User, ExamSession, StudentAnswer, Question, PaperQuestion, OralAssessment,
+    User, Course, Exam, ExamSession, StudentAnswer, Question, Paper, PaperQuestion, OralAssessment,
     CapabilitySnapshot,
 )
 from ..deps import get_current_user, require_roles
@@ -38,6 +38,7 @@ def session_detail(sid: int, user: User = Depends(get_current_user), db: Session
         raise HTTPException(404, "会话不存在")
     if user.role == "student" and session.user_id != user.id or user.role not in ("student", "admin", "teacher"):
         raise HTTPException(403, "无权查看此会话")
+    hide_solution = user.role == "student" and session.status == "in_progress"
     answers = db.query(StudentAnswer).filter_by(session_id=sid).all()
     items = []
     for sa in answers:
@@ -45,8 +46,9 @@ def session_detail(sid: int, user: User = Depends(get_current_user), db: Session
         pq = db.query(PaperQuestion).filter_by(paper_id=session.exam.paper_id, question_id=sa.question_id).first()
         items.append({
             "answer_id": sa.id, "question_id": q.id, "type": q.type, "stem": q.stem, "options": q.options or [],
-            "answer": q.answer, "score": pq.score if pq else 5.0,
-            "scoring_rubric": q.scoring_rubric or {}, "analysis": q.analysis or "",
+            "answer": "" if hide_solution else q.answer, "score": pq.score if pq else 5.0,
+            "scoring_rubric": {} if hide_solution else (q.scoring_rubric or {}),
+            "analysis": "" if hide_solution else (q.analysis or ""),
             "student_answer": sa.answer, "ai_score": sa.ai_score, "ai_feedback": sa.ai_feedback,
             "teacher_score": sa.teacher_score, "teacher_feedback": sa.teacher_feedback,
             "final_score": sa.final_score, "grading_status": sa.grading_status,
@@ -111,6 +113,13 @@ def teacher_grade(sid: int, req: TeacherGradeReq, user: User = Depends(require_r
 @router.post("/session/{sid}/oral-transcript")
 def upload_oral(sid: int, payload: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """前端口语识别后上传转写文本"""
+    session = db.query(ExamSession).get(sid)
+    if not session:
+        raise HTTPException(404, "会话不存在")
+    if session.user_id != user.id and user.role not in ("admin", "teacher"):
+        raise HTTPException(403, "无权修改该会话作答")
+    if user.role == "student" and (session.status != "in_progress" or session.submit_time is not None):
+        raise HTTPException(400, "考试已提交，不能修改口语转写")
     sa = db.query(StudentAnswer).filter_by(session_id=sid, question_id=payload.get("question_id")).first()
     if not sa:
         raise HTTPException(404, "作答记录不存在")
@@ -124,18 +133,18 @@ def upload_oral(sid: int, payload: dict, user: User = Depends(get_current_user),
 # ============ 成绩报告导出 ============
 
 @router.get("/exam/{exam_id}/report")
-def exam_report(exam_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def exam_report(exam_id: int, user: User = Depends(require_roles("admin", "teacher")), db: Session = Depends(get_db)):
     """生成考试成绩分析报告：考情总览、分数分布、题目分析、知识点掌握度"""
-    from ..models import Exam, Paper, PaperQuestion
     exam = db.query(Exam).get(exam_id)
     if not exam:
         raise HTTPException(404, "考试不存在")
 
+    course = db.query(Course).get(exam.course_id) if exam.course_id else None
     sessions = db.query(ExamSession).filter_by(exam_id=exam_id).all()
     submitted = [s for s in sessions if s.final_score is not None]
 
     if not submitted:
-        return {"exam_id": exam_id, "title": exam.title, "message": "暂无已提交成绩"}
+        return {"exam_id": exam_id, "title": exam.title, "course": course.name if course else "", "message": "暂无已提交成绩"}
 
     scores = [s.final_score for s in submitted]
     avg_score = sum(scores) / len(scores)
@@ -153,23 +162,27 @@ def exam_report(exam_id: int, user: User = Depends(get_current_user), db: Sessio
         elif s < 90: score_dist["80-89"] += 1
         else: score_dist["90-100"] += 1
 
-    # 题目正确率分析
+    # 题目正确率分析（仅统计本场考试已评分会话）
+    submitted_ids = [s.id for s in submitted]
     paper = db.query(Paper).get(exam.paper_id)
     question_stats = []
     if paper:
-        pqs = db.query(PaperQuestion).filter_by(paper_id=paper.id).order_by(PaperQuestion.order).all()
+        pqs = db.query(PaperQuestion).filter_by(paper_id=paper.id).order_by(PaperQuestion.order_index).all()
         for pq in pqs:
             q = db.query(Question).get(pq.question_id)
             if q:
-                answers = db.query(StudentAnswer).filter_by(question_id=q.id).all()
+                answers = db.query(StudentAnswer).filter(
+                    StudentAnswer.session_id.in_(submitted_ids),
+                    StudentAnswer.question_id == q.id,
+                ).all()
                 correct = len([a for a in answers if a.is_correct])
                 total = len(answers)
                 correct_rate = correct / total if total > 0 else 0
                 question_stats.append({
-                    "question_id": q.id, "order": pq.order, "type": q.type,
-                    "stem": q.stem[:100], "score": pq.score,
+                    "question_id": q.id, "order": pq.order_index, "type": q.type,
+                    "stem": (q.stem or "")[:100], "score": pq.score,
                     "correct_rate": round(correct_rate, 4), "correct_count": correct,
-                    "total_count": total, "knowledge_point": q.knowledge_point or "",
+                    "total_count": total, "knowledge_point": q.subject or "",
                     "difficulty": q.difficulty,
                 })
 
@@ -178,7 +191,7 @@ def exam_report(exam_id: int, user: User = Depends(get_current_user), db: Sessio
     std_dev = variance ** 0.5
 
     return {
-        "exam_id": exam_id, "title": exam.title, "course": exam.course.name if exam.course else "",
+        "exam_id": exam_id, "title": exam.title, "course": course.name if course else "",
         "total_participants": len(sessions), "submitted_count": len(submitted),
         "avg_score": round(avg_score, 2), "max_score": max_score, "min_score": min_score,
         "pass_rate": round(pass_count / len(submitted) * 100, 1),
@@ -192,7 +205,7 @@ def exam_report(exam_id: int, user: User = Depends(get_current_user), db: Sessio
 
 
 @router.get("/exam/{exam_id}/export")
-def export_report(exam_id: int, format: str = "json", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def export_report(exam_id: int, format: str = "json", user: User = Depends(require_roles("admin", "teacher")), db: Session = Depends(get_db)):
     """导出成绩报告：支持JSON/CSV格式"""
     report = exam_report(exam_id, user, db)
     if format == "csv":
