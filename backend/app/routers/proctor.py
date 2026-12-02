@@ -91,10 +91,13 @@ def report(sid: int, user: User = Depends(get_current_user), db: Session = Depen
     session = db.query(ExamSession).get(sid)
     if not session:
         raise HTTPException(404, "会话不存在")
+    if session.user_id != user.id and user.role not in ("admin", "teacher", "proctor"):
+        raise HTTPException(403, "无权查看该监考报告")
     fusion = replay_fusion(db, sid)
     summary = fusion.summary()
     summary["session_status"] = session.status
-    summary["student_name"] = (db.query(User).get(session.user_id).name if db.query(User).get(session.user_id) else "")
+    student = db.query(User).get(session.user_id)
+    summary["student_name"] = student.name if student else ""
     # 事件明细
     events = db.query(ProctorEvent).filter_by(session_id=sid).order_by(ProctorEvent.id).all()
     summary["events"] = [{
@@ -107,6 +110,11 @@ def report(sid: int, user: User = Depends(get_current_user), db: Session = Depen
 
 @router.get("/session/{sid}/evidence")
 def evidence(sid: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    session = db.query(ExamSession).get(sid)
+    if not session:
+        raise HTTPException(404, "会话不存在")
+    if session.user_id != user.id and user.role not in ("admin", "teacher", "proctor"):
+        raise HTTPException(403, "无权查看该证据链")
     rows = db.query(EvidenceChain).filter_by(session_id=sid).order_by(EvidenceChain.chain_index).all()
     chain = [{"index": r.chain_index, "prev_hash": r.prev_hash, "cur_hash": r.cur_hash,
               "event_id": r.event_id, "verified": r.verified} for r in rows]
@@ -117,7 +125,7 @@ def evidence(sid: int, user: User = Depends(get_current_user), db: Session = Dep
 
 
 @router.post("/verify")
-def verify(payload: dict):
+def verify(payload: dict, user: User = Depends(get_current_user)):
     """校验外部提供的证据链完整性"""
     chain = payload.get("chain", [])
     return verify_chain(chain)
@@ -180,7 +188,7 @@ def admin_session_detail(sid: int, user: User = Depends(get_current_user), db: S
         "session": {
             "id": session.id, "exam_id": session.exam_id, "status": session.status,
             "start_time": session.start_time.isoformat() if session.start_time else None,
-            "end_time": session.end_time.isoformat() if session.end_time else None,
+            "end_time": session.submit_time.isoformat() if session.submit_time else None,
             "risk_level": session.risk_level, "is_flagged": session.is_flagged,
             "cheat_confidence": session.cheat_confidence,
         },
