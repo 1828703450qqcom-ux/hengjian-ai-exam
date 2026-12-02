@@ -1,6 +1,7 @@
 """课程考核评估报告 API
 基于AI大模型辅助生成课程考核评估报告、试卷分析、总评成绩统计
 """
+from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import func, desc
@@ -11,7 +12,7 @@ from ..models import (
     User, Course, Exam, ExamParticipant, ExamSession, StudentAnswer,
     Paper, PaperQuestion, Question, CourseObjective,
 )
-from .auth import get_current_user
+from ..deps import require_roles
 
 router = APIRouter(prefix="/api/assessment-report", tags=["课程考核评估报告"])
 
@@ -26,12 +27,13 @@ class ReportGenerateReq(BaseModel):
 def get_exam_overview(
     exam_id: int,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(require_roles("admin", "teacher")),
 ):
     """获取考试概览数据（用于生成评估报告）"""
     exam = db.query(Exam).filter(Exam.id == exam_id).first()
     if not exam:
         raise HTTPException(404, "考试不存在")
+    course = db.query(Course).filter(Course.id == exam.course_id).first() if exam.course_id else None
 
     # 考生统计
     total_participants = db.query(ExamParticipant).filter_by(exam_id=exam_id).count()
@@ -78,7 +80,7 @@ def get_exam_overview(
         "exam_id": exam_id,
         "exam_title": exam.title,
         "course_id": exam.course_id,
-        "course_name": exam.course.name if exam.course else "",
+        "course_name": course.name if course else "",
         "exam_type": exam.exam_type,
         "start_time": exam.start_time.isoformat() if exam.start_time else None,
         "end_time": exam.end_time.isoformat() if exam.end_time else None,
@@ -106,7 +108,7 @@ def get_exam_overview(
 def get_question_analysis(
     exam_id: int,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(require_roles("admin", "teacher")),
 ):
     """获取题目分析数据（难度、区分度、得分率）"""
     exam = db.query(Exam).filter(Exam.id == exam_id).first()
@@ -118,7 +120,7 @@ def get_question_analysis(
     if not paper:
         return {"questions": [], "message": "试卷不存在"}
 
-    paper_questions = db.query(PaperQuestion).filter_by(paper_id=paper.id).order_by(PaperQuestion.order).all()
+    paper_questions = db.query(PaperQuestion).filter_by(paper_id=paper.id).order_by(PaperQuestion.order_index).all()
     sessions = db.query(ExamSession).filter_by(exam_id=exam_id).all()
     session_ids = [s.id for s in sessions]
 
@@ -129,10 +131,14 @@ def get_question_analysis(
             continue
 
         # 获取该题所有学生答案
-        answers = db.query(StudentAnswer).filter(
-            StudentAnswer.session_id.in_(session_ids),
-            StudentAnswer.question_id == pq.question_id,
-        ).all()
+        answers = (
+            db.query(StudentAnswer).filter(
+                StudentAnswer.session_id.in_(session_ids),
+                StudentAnswer.question_id == pq.question_id,
+            ).all()
+            if session_ids
+            else []
+        )
 
         total_answered = len(answers)
         scores = [a.final_score for a in answers if a.final_score is not None]
@@ -160,11 +166,12 @@ def get_question_analysis(
         else:
             avg_score = score_rate = correct_rate = difficulty = discrimination = 0
 
+        stem_text = question.stem or ""
         question_analysis.append({
             "question_id": pq.question_id,
-            "order": pq.order,
-            "question_type": question.question_type,
-            "content_preview": question.content[:50] + "..." if len(question.content) > 50 else question.content,
+            "order": pq.order_index,
+            "question_type": question.type,
+            "content_preview": stem_text[:50] + "..." if len(stem_text) > 50 else stem_text,
             "full_score": pq.score,
             "total_answered": total_answered,
             "avg_score": round(avg_score, 2),
@@ -189,7 +196,7 @@ def get_question_analysis(
 def generate_assessment_report(
     req: ReportGenerateReq,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(require_roles("admin", "teacher")),
 ):
     """生成课程考核评估报告（AI辅助分析）"""
     # 获取考试概览
@@ -322,6 +329,3 @@ def generate_improvement_points(question_analysis):
             })
 
     return points
-
-
-from datetime import datetime
